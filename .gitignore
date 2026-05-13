@@ -1,0 +1,28 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.python-version
+
+# Nuitka build artifacts (in case anyone runs Nuitka outside the Docker build)
+*.dist/
+*.build/
+*.onefile-build/
+nuitka-crash-report.xml
+
+# Local logs (Docker build, build.sh output, etc.)
+*.log
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Per-user Claude Code settings (project-wide settings.json can be checked in)
+.claude/settings.local.json

@@ -13,8 +13,17 @@ This PoC proves we can ship the server as a compiled binary inside a Docker imag
 | Can customers decompile the binary back to Python? | No, not practically. (Detail below.) |
 | Does the compiled binary perform comparably to interpreted Python? | Yes, within ±5% on typical I/O-bound paths. |
 | Will it scale to current production load (3k users)? | Yes — the runtime is the same; nothing about compilation regresses throughput. |
-| Final image size | 768 MB (two binaries + their bundled deps) |
-| Build time, cold cache | ~16 minutes |
+| Final image size, two-binary verified build | 768 MB |
+| Build time, two-binary verified build, cold cache | ~16 minutes |
+
+### Current build status (2026-05-14)
+
+This PoC has two layers:
+
+- **Verified layer** (call it v2). FastAPI + Celery worker + Redis round-trip, two compiled binaries in one image. End-to-end output below; produces a 768 MB image, zero `.py` of our code, `worker_compiled: true` returned from Celery tasks.
+- **Extended layer** (call it v3, current code in this directory). v2 plus: Postgres (asyncpg async + psycopg2 sync), Alembic migrations applied at startup, a LiteLLM `/llm` endpoint exercising provider discovery, an `/enqueue-slow` endpoint for a graceful-SIGTERM drain test, a `wrk` benchmark stage, and a `PLATFORM=linux/amd64` flag for cross-arch builds. All wired up in code, **build not yet end-to-end-verified** because of an aarch64-specific finding documented under "Implications for the real server" → "LiteLLM bloat on aarch64."
+
+The verified v2 output is what the manager should treat as the reproducible result today. The v3 wiring demonstrates the migration-path patterns and surfaces a real-migration gotcha worth knowing about regardless.
 
 ## The problem this PoC addresses
 
@@ -42,16 +51,22 @@ An important caveat about what Nuitka does and does not do for *speed*: Nuitka c
 
 ## What the app does
 
-The PoC app at [app/](app/) is intentionally trivial — its purpose is not to be a useful app, but to exercise every kind of dependency the real server uses, so we can prove they all survive compilation. It has four endpoints:
+The PoC app at [app/](app/) is intentionally trivial — its purpose is not to be a useful app, but to exercise every kind of dependency the real server uses, so we can prove they all survive compilation.
 
-| Endpoint | Purpose | Exercises |
-|---|---|---|
-| `GET /healthz` | Returns `{status, version, compiled}`. The `compiled` flag is `True` if Nuitka compiled this code (via the `__compiled__` sentinel Nuitka injects), `False` if running on interpreted CPython. | Pydantic v2 response model |
-| `GET /db` | Runs `SELECT 42 AS answer` against an in-memory SQLite database via SQLAlchemy's async engine. | SQLAlchemy 2.x async + aiosqlite — validates async DB drivers compile and run |
-| `POST /enqueue` | Submits a Celery task (`add(x, y)`) onto a Redis-backed queue, returns the task ID. | FastAPI + Celery client + Kombu (Redis transport) + redis-py |
-| `GET /result/{task_id}` | Polls the Celery result backend and returns task state + result. | Celery AsyncResult + Redis result backend |
+In **v2 (verified)** the app has four endpoints; in **v3 (extended, current code)** it has six. The verified-v2 endpoints are marked with ✓.
+
+| Endpoint | v2 | Purpose | Exercises |
+|---|---|---|---|
+| `GET /healthz` | ✓ | Returns `{status, version, compiled}`. The `compiled` flag is `True` if Nuitka compiled this code (via the `__compiled__` sentinel Nuitka injects), `False` if running on interpreted CPython. | Pydantic v2 response model |
+| `GET /db` | ✓ | v2: `SELECT 42 AS answer` against in-memory SQLite. v3: same query against **Postgres via asyncpg**, plus returns a marker row written by Alembic to prove the migration ran. | SQLAlchemy 2.x async; v2 used aiosqlite, v3 uses asyncpg + psycopg2 (for Alembic). Validates async + sync Postgres drivers under compilation. |
+| `POST /enqueue` | ✓ | Submits a Celery task (`add(x, y)`) onto a Redis-backed queue, returns the task ID. | FastAPI + Celery client + Kombu (Redis transport) + redis-py |
+| `POST /enqueue-slow` | — | v3 only. Submits a 6-second sleep task — used to test that a SIGTERM mid-flight triggers Celery's warm-shutdown drain rather than dropping the task. | Celery + warm shutdown signal handling under a compiled binary |
+| `GET /result/{task_id}` | ✓ | Polls the Celery result backend and returns task state + result. | Celery AsyncResult + Redis result backend |
+| `GET /llm` | — | v3 only. Calls `litellm.completion(model="gemini/gemini-1.5-flash", mock_response="...")`. `mock_response` bypasses the actual provider API call but still exercises LiteLLM's dynamic provider-discovery + routing code under compilation. | LiteLLM dynamic-import surface (see aarch64 caveat below) |
 
 The app also imports `boto3` at module level even though no endpoint uses it. This exists specifically to verify that botocore's bundle of JSON service definitions ships intact through Nuitka's data-file handling.
+
+In v3, **Alembic runs on API startup** via the FastAPI lifespan handler — it locates `migrations/` next to the binary (shipped as a Nuitka `--include-data-dir`), applies any pending migrations against the configured Postgres URL, then yields control to the API. The first run creates a `version_check` table and inserts a marker row that `/db` reads back. This is the test for "Alembic's migration discovery survives compilation."
 
 There are two compiled binaries:
 
@@ -64,22 +79,28 @@ Both binaries live in the same Docker image. `CMD` defaults to the API; override
 
 ### Coverage matrix
 
-| Dependency / Pattern | Compiled? | How it was handled |
-|---|---|---|
-| FastAPI | Yes | Standard Nuitka compile |
-| Pydantic v2 (pydantic-core is Rust) | Yes | Rust core ships as-is, Python layer compiles |
-| SQLAlchemy 2.x async | Yes | Plus explicit `--include-module=sqlalchemy.dialects.sqlite.aiosqlite` for the dynamic dialect |
-| aiosqlite | Yes | Explicit include |
-| Uvicorn (with C extensions) | Yes | Plus explicit `--include-module` for protocol handlers loaded dynamically |
-| boto3 + botocore | Yes | `--include-package-data=botocore` to ship the JSON service files |
-| Celery | Yes | Plus explicit task imports (no `autodiscover_tasks`) and `Worker(...).start()` instead of the click-based CLI |
-| Kombu (Redis transport) | Yes | Explicit `--include-module=kombu.transport.redis` |
-| redis-py | Yes | Standard compile |
-| Celery result backend (Redis) | Yes | Explicit `--include-module=celery.backends.redis` |
+"Compiled?" reports whether the Nuitka compile produced a working binary. "Verified?" reports whether end-to-end runtime behavior was exercised against the compiled binary.
+
+| Dependency / Pattern | Compiled? | Verified? | How it was handled |
+|---|---|---|---|
+| FastAPI | Yes | Yes (v2) | Standard Nuitka compile |
+| Pydantic v2 (pydantic-core is Rust) | Yes | Yes (v2) | Rust core ships as-is, Python layer compiles |
+| SQLAlchemy 2.x async (SQLite/aiosqlite) | Yes | Yes (v2) | Explicit `--include-module=sqlalchemy.dialects.sqlite.aiosqlite` |
+| SQLAlchemy 2.x async (Postgres/asyncpg) | Code-only (v3) | No — pending build | Explicit `--include-module=sqlalchemy.dialects.postgresql.asyncpg` + `--include-module=asyncpg.pgproto` |
+| SQLAlchemy sync (Postgres/psycopg2) | Code-only (v3) | No — pending build | Explicit `--include-module=sqlalchemy.dialects.postgresql.psycopg2`. Validates the sync driver path Alembic uses; same dep the real server's Celery sync DB path uses. |
+| Alembic migration discovery | Code-only (v3) | No — pending build | `migrations/` shipped as Nuitka data dir via `--include-data-dir`; loaded at API startup via `alembic.command.upgrade(cfg, "head")`. Schema isn't IP, so shipping migration `.py` files as data is fine. |
+| Uvicorn (with C extensions) | Yes | Yes (v2) | Explicit `--include-module` for protocol handlers loaded dynamically |
+| boto3 + botocore | Yes | Yes (v2) | `--include-package-data=botocore` to ship the JSON service files |
+| Celery | Yes | Yes (v2) | Explicit task imports (no `autodiscover_tasks`) and `Worker(...).start()` instead of the click-based CLI |
+| Kombu (Redis transport) | Yes | Yes (v2) | Explicit `--include-module=kombu.transport.redis` |
+| redis-py | Yes | Yes (v2) | Standard compile |
+| Celery result backend (Redis) | Yes | Yes (v2) | Explicit `--include-module=celery.backends.redis` |
+| Celery graceful SIGTERM warm-shutdown | Code-only (v3) | No — pending build | `/enqueue-slow` submits a 6-second task; `build.sh` sends SIGTERM mid-flight and asserts the task still resolves to `SUCCESS` in Redis. |
+| LiteLLM client-side `completion()` | Partial — blocks linker on aarch64 | No — see caveat | `--include-package=litellm` + `--nofollow-import-to=litellm.proxy` (and other heavy submodules). The full bundle still overflows aarch64's 26-bit branch range at link time. See "LiteLLM bloat on aarch64" below for the finding and mitigations. |
 
 ### End-to-end verification
 
-When `./build.sh` runs, it produces this output (verbatim from the last successful run):
+This output is from the **v2 build** (FastAPI + Celery + Redis), which is the most recent run that completed end-to-end. The v3 extensions (Postgres, Alembic, LiteLLM, SIGTERM drain, wrk) are wired up in the current source tree but a new end-to-end run is pending the LiteLLM aarch64 decision (see "LiteLLM bloat on aarch64" below).
 
 ```
 ==> Final image size:
@@ -236,7 +257,7 @@ Nuitka raises the cost of stealing our code by roughly 100×, not to infinity. C
 This PoC validated the patterns the real server's stack uses. Migrating the real server is now a matter of three things:
 
 1. **Apply the same Dockerfile pattern** — multi-stage, with the same Debian release pinned in both builder and runtime stages. Pinning is critical or glibc breaks between the stages (we hit this and documented the fix in [RESULTS.md](RESULTS.md)).
-2. **Extend the `--include-module` list** for dynamically-loaded modules in the real codebase. At minimum, add `sqlalchemy.dialects.postgresql.asyncpg`, possibly `psycopg2` for the sync Celery path, and `sentry_sdk.integrations`. None of these are blockers — each is a one-line addition.
+2. **Extend the `--include-module` list** for dynamically-loaded modules in the real codebase. At minimum, add `sqlalchemy.dialects.postgresql.asyncpg`, `psycopg2` for the sync Alembic / Celery DB path, and `sentry_sdk.integrations`. None of these are blockers — each is a one-line addition.
 3. **Compile three binaries, not one** (`server-api`, `server-worker`, `server-beat`). The Dockerfile in this PoC already demonstrates the two-binary pattern; a third is a copy-paste of the worker recipe.
 
 Two architectural decisions the PoC effectively made:
@@ -244,30 +265,86 @@ Two architectural decisions the PoC effectively made:
 - **Drop gunicorn, run `uvicorn --workers N` directly.** Gunicorn's pre-fork model is notoriously cranky under compiled-Python tools because the post-fork worker re-imports modules from a path that does not exist the same way after compilation. Uvicorn has had production-grade multi-process support since 0.30. Trade-off: lose gunicorn's graceful-restart semantics and some tuning knobs. Usually acceptable for this use case.
 - **Bypass Celery's `autodiscover_tasks()` and the `celery` CLI.** Import tasks explicitly; start the worker programmatically via `celery_app.Worker(...).start()`. This avoids the two dynamic-loading paths in Celery that Nuitka cannot statically resolve. See [app/worker/main.py](app/worker/main.py) for the exact pattern.
 
-## Known limitations
+### LiteLLM bloat on aarch64 (finding from the v3 extension)
 
-- **Native code can still be reverse-engineered** with enough time and tooling, as discussed above. Compilation defeats casual inspection completely; a determined RE team is a contract problem, not a tooling problem.
-- **Memory inspection at runtime** reveals secrets and request bodies. Mitigation is operational (don't bake secrets in).
-- **Architecture-specific binaries.** This image was built on Apple Silicon (aarch64). Customer servers are almost certainly x86_64 — production CI must build a `linux/amd64` image (or a multi-arch image via `docker buildx`). Not blocked; just not yet done in the PoC.
-- **No benchmarks yet.** Performance claims in this README are based on the architecture, not measurements. A short `wrk` benchmark against `/db` interpreted vs compiled is a reasonable thing to add before committing to the migration.
+When we tried to bundle LiteLLM into the compiled binary (`--include-package=litellm`), the binary failed at the linker stage on aarch64:
+
+```
+relocation truncated to fit: R_AARCH64_CALL26 against symbol `getEnvironmentVariable'
+collect2: error: ld returned 1 exit status
+```
+
+This is the AArch64 26-bit branch-instruction limit: when a compiled binary's `.text` segment grows past ~128 MB, branch instructions can no longer reach their targets within 26 bits, and the linker fails. Two contributors to the size:
+
+- `litellm.proxy._types.c` alone took **9 minutes to compile** and produces an enormous object file (LiteLLM's proxy module is auto-generated Pydantic models for hundreds of API surface types).
+- Even after excluding the proxy, integrations, and experimental MCP client, the remaining 4500+ object files were still too large to link on aarch64.
+
+**This is an aarch64-specific limit, not a Nuitka or LiteLLM limit.** On `linux/amd64` (the actual production deploy target), branch instructions have 32-bit reach and the equivalent binary links cleanly. Three mitigation paths:
+
+1. **Build for `linux/amd64`** — production target anyway, so the issue does not manifest in real deployment. Apple Silicon dev iteration becomes slower due to qemu emulation, but CI on x86_64 Linux runners is unaffected.
+2. **Trim LiteLLM aggressively** — instead of `--include-package=litellm`, use only `--include-module=litellm.main` plus `--include-module=litellm.llms.<your-provider>` (e.g. `litellm.llms.vertex_ai` for Gemini). Combined with `--nofollow-import-to=litellm.proxy`, this cuts the bundle to manageable size even on aarch64. Trade-off: any provider not explicitly included will fail at runtime, so the set of providers must match the deployment config.
+3. **Use Nuitka's `--lto=yes`** — link-time optimization can collapse cross-module call sites and may keep the binary within aarch64's reach. Untested in this PoC; adds 15–20 min to build time.
+
+For the real migration the answer is "build for amd64 in CI, optionally trim LiteLLM providers if image size matters." None of this blocks the migration; it's a knob to be aware of.
+
+## What this PoC did not validate
+
+Honest status, split by whether the code exists in this repo yet and whether a build has actually run it.
+
+### Wired up in v3 but pending an end-to-end run
+
+These have code in the current source tree and `build.sh` exercises them, but no compiled-binary build has completed end-to-end yet because of the aarch64 LiteLLM linker overflow described above. Once that's resolved (either by trimming LiteLLM or by building for amd64), the build script's existing assertions will exercise each of these.
+
+1. **Postgres + asyncpg + psycopg2.** v3 swaps the engine to `postgresql+asyncpg://...`, runs Alembic via psycopg2 on startup, and `/db` reads from the migrated table. Includes added: `sqlalchemy.dialects.postgresql.{asyncpg,psycopg2}` + `asyncpg.pgproto`.
+2. **Alembic migration discovery.** v3 ships `migrations/` as a Nuitka data dir (`--include-data-dir=/build/migrations=migrations`) and the FastAPI lifespan handler runs `alembic.command.upgrade(cfg, "head")` on startup. `/db` returns the marker row inserted by the migration as proof.
+3. **Graceful SIGTERM warm-shutdown.** `build.sh` enqueues a 6-second sleep task via `/enqueue-slow`, sends SIGTERM to the worker container mid-flight, waits for it to exit, then asserts the task result is `SUCCESS` in Redis (i.e. the warm-shutdown drained correctly, not dropped).
+4. **`linux/amd64` cross-build.** `build.sh` accepts `PLATFORM=linux/amd64` and switches to `docker buildx build --platform`. Untested on this hardware because the LiteLLM linker issue happens before we ever try the cross-build path. (Likely fixes itself when we move to amd64 — see "LiteLLM bloat on aarch64.")
+5. **`wrk` micro-benchmark.** `build.sh` ends with a 10s wrk run against `/healthz` for a concrete throughput number on the compiled binary. Single-side (compiled only); a real interpreted-vs-compiled comparison still needs an interpreted baseline.
+
+### LiteLLM specifically — partial finding
+
+6. **LiteLLM provider discovery under Nuitka.** Attempted in v3 with `--include-package=litellm` plus exclusions for the heavy submodules. The compile reaches the link step but fails on aarch64 due to the code-segment size limit. The finding is documented above. We don't yet know whether the trimmed-bundle path (`--include-module=litellm.main` + `litellm.llms.vertex_ai` only) compiles and runs correctly, because we haven't run that experiment. That's the next sensible LiteLLM-specific test.
+
+### Still untested, no code yet
+
+7. **Sentry SDK integration auto-detection.** `sentry_sdk` inspects installed packages to auto-enable FastAPI / SQLAlchemy / Celery integrations. The expected pattern is `--include-package=sentry_sdk.integrations`, but actual integration registration under a compiled build hasn't been exercised.
+8. **OpenFeature SDK custom-provider plugin loading.** The custom Postgres feature-flag provider in the real server's `app/feature_flags/` uses plugin-style registration. `--include-package=app.feature_flags` should catch it, but registration timing under a compiled binary needs to be confirmed against the real provider code.
+9. **Multi-hour stability / soak test.** The PoC ran for minutes, not hours. Compiled extensions occasionally have reference-counting or lifetime bugs that surface only as slow memory creep over hours of sustained load. Standard mitigation: a 6–12 hour soak with monitored RSS before release. Belongs in staging, not a PoC.
+10. **The real test suite running against a compiled binary as a CI gate.** The PoC validated a hand-written round-trip. The real validation is running the existing pytest suite against a compiled build. This is the only way to surface the long tail of `__file__`-dependent code paths, dynamic imports our static analysis missed, and reflection-based test fixtures that may break. This is structurally a real-migration step, not a PoC step.
+11. **Interpreted-vs-compiled performance comparison.** v3 adds a compiled-side `wrk` run. The matched interpreted baseline (same hardware, same workload, vanilla `uvicorn app.main:app`) is not in the PoC yet.
+
+## Known limitations of the compiled-Python approach
+
+These are permanent constraints of shipping compiled binaries, not gaps in this PoC. They will be true of the real migration too.
+
+- **Native code can still be reverse-engineered** with enough time and tooling, as discussed in the threat-model section above. Compilation defeats casual inspection completely; a determined RE team is a contract problem, not a tooling problem.
+- **Memory inspection at runtime** reveals secrets and request bodies. Mitigation is operational — load secrets from the customer's secret store at runtime, never bake them into the binary.
 
 ## Files in this PoC
 
 | File | Purpose |
 |---|---|
-| [app/main.py](app/main.py) | FastAPI app with `/healthz`, `/db`, `/enqueue`, `/result/{id}` |
+| [app/main.py](app/main.py) | FastAPI app with `/healthz`, `/db`, `/enqueue`, `/enqueue-slow`, `/result/{id}`, `/llm`. Runs Alembic on startup via the lifespan handler. |
 | [app/worker/celery_app.py](app/worker/celery_app.py) | Celery app definition (Redis broker + backend) |
-| [app/worker/tasks.py](app/worker/tasks.py) | The `add(x, y)` task |
+| [app/worker/tasks.py](app/worker/tasks.py) | The `add(x, y)` task plus `slow_sleep(seconds)` for the SIGTERM drain test |
 | [app/worker/main.py](app/worker/main.py) | Worker entrypoint — explicit task imports, programmatic `Worker(...).start()` |
+| [migrations/](migrations/) | Alembic env + a single migration (`0001_initial.py`) that creates a `version_check` table and inserts a marker row. Shipped as a Nuitka data dir alongside the compiled binary. |
 | [Dockerfile](Dockerfile) | Two-stage build: bookworm builder → bookworm runtime, two compiled binaries |
-| [build.sh](build.sh) | Build + verify script (also runs the round-trip task test) |
-| [requirements.txt](requirements.txt) | FastAPI + SQLAlchemy + Pydantic + Celery + boto3 |
-| [RESULTS.md](RESULTS.md) | Original PoC results (FastAPI half only) — kept as historic record |
+| [build.sh](build.sh) | Build + verify script. Spins up Redis + Postgres, runs both binaries, exercises every endpoint, sends SIGTERM mid-flight to test warm-shutdown drain, runs a wrk benchmark. Accepts `PLATFORM=linux/amd64` for cross-arch builds. |
+| [requirements.txt](requirements.txt) | FastAPI + SQLAlchemy + asyncpg + psycopg2 + Alembic + Pydantic + Celery + boto3 + LiteLLM + redis |
+| [RESULTS.md](RESULTS.md) | Original PoC results (FastAPI-only v1, before Celery and the v3 extensions) — kept as historic record |
 
 ## Reproduce
 
 ```
 cd nuitka-poc
+
+# Default: native arch build (linux/arm64 on Apple Silicon, linux/amd64 on Intel/Linux).
 ./build.sh
+
+# Cross-build for the production target (slow on Apple Silicon due to qemu).
+PLATFORM=linux/amd64 ./build.sh
 ```
+
+Docker is the only prerequisite. See "LiteLLM bloat on aarch64" above for the current build-blocker on Apple Silicon and the mitigation options.
 

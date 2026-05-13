@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+build/
+out/
+*.dist/
+*.build/
+RESULTS.md
+build.sh
+README.md
