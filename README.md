@@ -332,6 +332,7 @@ These are permanent constraints of shipping compiled binaries, not gaps in this 
 | [Dockerfile](Dockerfile) | Two-stage build: bookworm builder → bookworm runtime, two compiled binaries |
 | [build.sh](build.sh) | Build + verify script. Spins up Redis + Postgres, runs both binaries, exercises every endpoint, sends SIGTERM mid-flight to test warm-shutdown drain, runs a wrk benchmark. Accepts `PLATFORM=linux/amd64` for cross-arch builds. |
 | [requirements.txt](requirements.txt) | FastAPI + SQLAlchemy + asyncpg + psycopg2 + Alembic + Pydantic + Celery + boto3 + LiteLLM + redis |
+| [HOWTO_NUITKA.md](HOWTO_NUITKA.md) | Practical runbook for other teams: how to apply this Nuitka pattern to their own Python service. Step-by-step migration, stack-specific `--include-module` flags, known gotchas, verification checklist. |
 | [RESULTS.md](RESULTS.md) | Original PoC results (FastAPI-only v1, before Celery and the v3 extensions) — kept as historic record |
 
 ## Reproduce
