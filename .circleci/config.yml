@@ -13,12 +13,15 @@ jobs:
       - python/install-packages
       - run:
           name: Install test dependencies
-          command: pip install pytest
+          # pytest is pinned here until it is added to requirements.txt
+          command: pip install "pytest>=8.0,<9"
       - run:
           name: Run tests
-          command: pytest --junitxml=junit.xml || ((($? == 5)) && echo 'Did not find any tests to run.')
+          command: |
+            mkdir -p test-results
+            pytest --junitxml=test-results/junit.xml || ((($? == 5)) && echo 'Did not find any tests to run.')
       - store_test_results:
-          path: junit.xml
+          path: test-results
   deploy:
     # This is an example deploy job, not actually used by the workflow
     docker:
